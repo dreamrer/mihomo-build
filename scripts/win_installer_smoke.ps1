@@ -182,3 +182,6 @@ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 "警告 $($warn.Count) 项: $($warn -join ' / ')"
 "失败 $($fail.Count) 项: $($fail -join ' / ')"
 if ($fail.Count -gt 0) { exit 1 }
+# 明确以 0 结束:不写的话 GitHub 用最后一个外部命令的退出码(上面收尾的 sc.exe delete
+# 在服务已被卸载删掉时返回非 0),全部通过也显示 exit code 1(2026-11-30)。
+exit 0
