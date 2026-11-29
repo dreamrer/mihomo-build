@@ -61,6 +61,13 @@ function ShowInnoLog([string]$file) {
       Select-Object -Last 60
   } catch { "读日志失败: $_" }
 }
+# 失败时看原始日志最后几十行(上面的过滤会漏掉没带关键字的那行,2026-11-30)
+function ShowLogTail([string]$file, [int]$n = 40) {
+  try {
+    "--- $(Split-Path -Leaf $file) 最后 $n 行"
+    if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file | Select-Object -Last $n }
+  } catch { "读日志失败: $_" }
+}
 function ShowServiceState([string]$name) {
   try {
     $s = Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -145,7 +152,10 @@ if ($svcName) {
   Check '升级后组件照常在管道上答话' ($r2 -match 'x-apex-helper-reject: exe_mismatch') $r2
   $p2 = (Get-CimInstance Win32_Service -Filter "Name='$svcName'").PathName
   Check '升级后服务命令行没变' ($p2 -eq $j.binPath) "got: $p2"
-  if ($fail.Count -gt $failBeforeUpgradeChecks) { ShowServiceState $svcName; ShowInnoLog (Join-Path $log 'upgrade.log') }
+  if ($fail.Count -gt $failBeforeUpgradeChecks) {
+    ShowServiceState $svcName; ShowInnoLog (Join-Path $log 'upgrade.log')
+    Get-Content -LiteralPath (Join-Path $log 'upgrade.log') | Where-Object { $_ -match 'app dir|saved cmd|dir-hit' }
+  }
 }
 
 # ─── D. 卸载 ─────────────────────────────────────────────────────────────
@@ -154,7 +164,14 @@ $code = Run (Join-Path $root 'unins000.exe') "/VERYSILENT /SUPPRESSMSGBOXES /NOR
 # 第一段马上退出,真正干活的是带 /SECONDPHASE 的子进程
 Check '卸载跑完(卸载项消失)' (Retry { -not ($key -and (Test-Path $key)) } 180)
 Check '安装目录删掉了' (Retry { -not (Test-Path -LiteralPath $root) } 60) ((Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object FullName) -join '; ')
-if ($fail -contains '安装目录删掉了') { ShowInnoLog (Join-Path $log 'uninstall.log') }
+if ($fail -contains '安装目录删掉了') {
+  ShowInnoLog (Join-Path $log 'uninstall.log')
+  ShowLogTail (Join-Path $log 'uninstall.log') 40
+  # 目录还在但上面列不出东西:用 cmd 再列一遍(含隐藏 / 系统属性),再看是谁占着这个目录
+  "--- 目录剩余(cmd dir /a /s)"; cmd /c "dir /a /s /b `"$root`"" 2>&1 | Select-Object -First 20
+  "--- 当前工作目录在里面的进程"
+  Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root) } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }
+}
 if ($svcName) { Check '服务删掉了' (Retry { -not (Get-Service $svcName -ErrorAction SilentlyContinue) } 30) }
 Check '没有残留进程' (-not (Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($root) }))
 
