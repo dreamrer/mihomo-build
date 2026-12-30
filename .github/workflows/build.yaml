@@ -2435,6 +2435,12 @@ jobs:
           submodules: recursive
           ref: ${{ env.PRIVATE_REF }}
 
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+        with:
+          path: .apex-build-tools
+          sparse-checkout: scripts
+
       - name: Take the built kernel (linux-amd64)
         if: needs.setup.outputs.kernel_sha != ''
         uses: actions/cache/restore@v4
@@ -2513,9 +2519,13 @@ jobs:
           VER="$VER_RAW"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           APP_NAME="$APP_NAME_RAW"
-          PKG_NAME="$(printf '%s' "$APP_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9-')"
-          [ -z "$PKG_NAME" ] && PKG_NAME="mihomo"
-          echo "APP_NAME=$APP_NAME  PKG_NAME=$PKG_NAME"
+          # 中文品牌的包名取英文名 / 拼音(规则见脚本)。装不上 pypinyin 就停:包名时有时无会让路由器升级冲突。
+          python3 -m pip install --quiet --break-system-packages pypinyin
+          PKG_NAMES="$(python3 .apex-build-tools/scripts/router_pkg_name.py "$APP_NAME" "$APP_NAME_EN")"
+          PKG_NAME="$(printf '%s\n' "$PKG_NAMES" | sed -n 1p)"
+          PKG_OLD="$(printf '%s\n' "$PKG_NAMES" | sed -n 2p)"
+          [ -n "$PKG_NAME" ] || { echo "::error::路由器包名是空的"; exit 1; }
+          echo "APP_NAME=$APP_NAME  PKG_NAME=$PKG_NAME  PKG_OLD=$PKG_OLD"
           LDFLAGS="-w -s -X 'github.com/metacubex/mihomo/constant.Version=$VER' -X 'github.com/metacubex/mihomo/constant.BuildTime=$BUILD_TIME'"
           MIHOMO_VERSION="v1.19.33"
           CORE_DIR="/tmp/mihomo-src"
@@ -2688,6 +2698,8 @@ jobs:
               printf 'Section: net\n'
               printf 'Priority: optional\n'
               printf 'Depends: curl, ca-bundle, kmod-nft-tproxy\n'
+              # 换过包名:两行都写 opkg 才会自动卸掉旧包(改过的配置保留),否则文件冲突装不上。
+              if [ -n "$PKG_OLD" ]; then printf 'Conflicts: %s\nReplaces: %s\n' "$PKG_OLD" "$PKG_OLD"; fi
               printf 'Description: %s VPN client for OpenWrt.\n' "$APP_NAME"
             } > "$ctl/control"
             {
@@ -2746,6 +2758,7 @@ jobs:
             printf 'Section: luci\n'
             printf 'Priority: optional\n'
             printf 'Depends: %s, luci-base, luci-compat\n' "$PKG_NAME"
+            if [ -n "$PKG_OLD" ]; then LUCI_OLD="luci-app-$(printf '%s' "$PKG_OLD" | sed 's/, /, luci-app-/g')"; printf 'Conflicts: %s\nReplaces: %s\n' "$LUCI_OLD" "$LUCI_OLD"; fi
             printf 'Description: LuCI web interface for %s.\n' "$APP_NAME"
           } > "$luci_ctl/control"
           {
