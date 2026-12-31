@@ -132,11 +132,16 @@ env:
 jobs:
   setup:
     runs-on: ubuntu-latest
+    # actions: read 用来查内核缓存在不在(见 Resolve kernel commit)。
+    permissions:
+      contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       has_matrix: ${{ steps.set-matrix.outputs.has_matrix }}
       kernel_sha: ${{ steps.kernel.outputs.sha }}
       kernel_matrix: ${{ steps.kernel.outputs.matrix }}
+      kernel_todo: ${{ steps.kernel.outputs.todo }}
     steps:
       # 自研内核:永远用内核仓库 main 的最新提交。在这里定一次,这次打包的所有平台都用它 ——
       # 各平台各自去取的话,中途有人推代码,同一次打包就会混着两份内核。
@@ -146,6 +151,8 @@ jobs:
         env:
           REPO: ${{ secrets.APEX_KERNEL_REPO }}
           PLATFORMS: ${{ inputs.platforms }}
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ -z "$REPO" ]; then
             echo "::error::选了自研内核,但仓库没配密钥 APEX_KERNEL_REPO"; exit 1
@@ -154,9 +161,13 @@ jobs:
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::读不到内核仓库的 main(检查密钥 APEX_KERNEL_REPO 的地址和令牌权限)"; exit 1
           fi
-          python3 - "$PLATFORMS" >> "$GITHUB_OUTPUT" <<'EOF'
-          import json, sys
+          # 已经编好(有缓存)的目标在这里就剔掉,不再为它开机器 —— Mac 机器经常排不到,
+          # 以前内核明明有缓存,也要排两台 Mac 只为查一眼缓存。查不到/查失败一律当没有,照编。
+          # 两个 Mac 目标合在一台 Mac 上编,少排一次队。
+          python3 - "$PLATFORMS" "$sha" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os, sys, urllib.parse, urllib.request
           want = {p.strip() for p in sys.argv[1].split(",") if p.strip()}
+          sha = sys.argv[2]
           need = {
               "android": ["android"], "android-mobile": ["android"], "android-tv": ["android"],
               "linux": ["linux-amd64"], "windows": ["windows-amd64"],
@@ -164,7 +175,35 @@ jobs:
               "openwrt": ["linux-amd64", "linux-arm64", "linux-armv7"],
           }
           targets = sorted({t for p in (want or need) for t in need.get(p, [])})
-          print("matrix=" + json.dumps({"target": targets}))
+
+          # 缓存只有本次的 ref 和默认分支上的才取得到,别的分支存的不算。
+          refs = {os.environ.get("GITHUB_REF", ""), "refs/heads/" + os.environ.get("DEFAULT_BRANCH", "")}
+          def cached(target):
+              key = f"kernel-v2-{target}-{sha}"
+              url = (os.environ.get("GITHUB_API_URL", "https://api.github.com") + "/repos/"
+                     + os.environ["GITHUB_REPOSITORY"] + "/actions/caches?per_page=100&key="
+                     + urllib.parse.quote(key))
+              req = urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + os.environ.get("GH_TOKEN", ""),
+                  "Accept": "application/vnd.github+json",
+              })
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      items = json.load(r).get("actions_caches", [])
+              except Exception as e:
+                  print(f"查缓存失败({target}): {type(e).__name__},按没有处理", file=sys.stderr)
+                  return False
+              return any(c.get("key") == key and c.get("ref") in refs for c in items)
+
+          todo = [t for t in targets if not cached(t)]
+          print("已有缓存:", sorted(set(targets) - set(todo)), "要编:", todo, file=sys.stderr)
+          mac = [t for t in todo if t.startswith("darwin")]
+          include = [{"target": t, "os": "ubuntu-latest", "targets": t}
+                     for t in todo if not t.startswith("darwin")]
+          if mac:
+              include.append({"target": "darwin", "os": "macos-latest", "targets": " ".join(mac)})
+          print("matrix=" + json.dumps({"include": include}))
+          print("todo=" + ("true" if include else "false"))
           EOF
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "内核提交: $sha"
@@ -213,8 +252,8 @@ jobs:
   # Windows 的也在 Linux 上交叉编(内核仓库自己就是这么编、这么测的)。
   kernel:
     needs: setup
-    if: needs.setup.outputs.kernel_sha != ''
-    runs-on: ${{ startsWith(matrix.target, 'darwin') && 'macos-latest' || 'ubuntu-latest' }}
+    if: needs.setup.outputs.kernel_sha != '' && needs.setup.outputs.kernel_todo == 'true'
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -238,17 +277,7 @@ jobs:
           fi
           if [ -n "$r" ]; then echo "::add-mask::$r"; fi
 
-      - name: Look for a built kernel
-        id: built
-        uses: actions/cache/restore@v4
-        with:
-          path: kernel-prebuilt/${{ matrix.target }}
-          key: kernel-v2-${{ matrix.target }}-${{ needs.setup.outputs.kernel_sha }}
-          enableCrossOsArchive: true
-          lookup-only: true
-
       - name: Checkout private source
-        if: steps.built.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo || secrets.PRIVATE_REPO_NAME }}
@@ -257,7 +286,6 @@ jobs:
           persist-credentials: false
 
       - name: Tools
-        if: steps.built.outputs.cache-hit != 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -268,7 +296,7 @@ jobs:
           # rustfmt 不能省:没有它 bindgen 生成的是空文件。
           rustup toolchain install 1.96.0 --profile minimal -c rustfmt && rustup default 1.96.0
           case "$TARGET" in
-            darwin-*) ;;
+            darwin*) ;;
             android)
               echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
               yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;28.2.13676358' > /dev/null || true
@@ -286,25 +314,48 @@ jobs:
           esac
 
       - name: Build kernel
-        if: steps.built.outputs.cache-hit != 'true'
         env:
           APEX_KERNEL_REPO: ${{ secrets.APEX_KERNEL_REPO }}
           APEX_KERNEL_REF:  ${{ needs.setup.outputs.kernel_sha }}
           CARGO_INCREMENTAL: "0"
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
         run: |
-          set -euo pipefail
-          d=kernel-prebuilt/$TARGET; mkdir -p "$d"
-          v=$(bash scripts/build-kernel-core.sh "$TARGET" "$d/core" | tail -n 1)
-          printf '%s\n' "$v" > "$d/version"
-          ls -l "$d"
+          set -uo pipefail
+          # 一个没编成不拖累另一个:编成的照样存缓存,最后再报失败。
+          bad=""
+          for t in $TARGETS; do
+            d=kernel-prebuilt/$t; mkdir -p "$d"
+            if v=$(bash scripts/build-kernel-core.sh "$t" "$d/core" | tail -n 1) && [ -s "$d/core" ]; then
+              printf '%s\n' "$v" > "$d/version"
+              ls -l "$d"
+            else
+              echo "::error::内核 $t 没编成"; rm -rf "$d"; bad="$bad $t"
+            fi
+          done
+          [ -z "$bad" ]
 
       - name: Keep the built kernel
-        if: steps.built.outputs.cache-hit != 'true'
+        if: matrix.target != 'darwin'
         uses: actions/cache/save@v4
         with:
           path: kernel-prebuilt/${{ matrix.target }}
           key: kernel-v2-${{ matrix.target }}-${{ needs.setup.outputs.kernel_sha }}
+          enableCrossOsArchive: true
+
+      - name: Keep the built kernel (darwin-arm64)
+        if: always() && matrix.target == 'darwin' && hashFiles('kernel-prebuilt/darwin-arm64/version') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: kernel-prebuilt/darwin-arm64
+          key: kernel-v2-darwin-arm64-${{ needs.setup.outputs.kernel_sha }}
+          enableCrossOsArchive: true
+
+      - name: Keep the built kernel (darwin-amd64)
+        if: always() && matrix.target == 'darwin' && hashFiles('kernel-prebuilt/darwin-amd64/version') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: kernel-prebuilt/darwin-amd64
+          key: kernel-v2-darwin-amd64-${{ needs.setup.outputs.kernel_sha }}
           enableCrossOsArchive: true
 
   build:
